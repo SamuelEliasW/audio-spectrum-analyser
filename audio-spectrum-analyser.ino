@@ -4,8 +4,16 @@
 #include "cy_sar.h"
 
 // ====================================================================
+// Prototypes
+// ====================================================================
+void MovingAvgFilter();
+void NoteDetectionAlgorithm();
+void PeakDetectionLED();
+
+// ====================================================================
 // SYSTEM CONFIGURATION
 // ====================================================================
+
 #define SAMPLES 512
 #define DECIMATION_FACTOR 8
 #define SAMPLING_RATE 96000
@@ -27,6 +35,16 @@ Adafruit_NeoPixel stripHigh = Adafruit_NeoPixel(NUM_LEDS, LED_HIGH_PIN, NEO_GRB 
 #define MAX_LOW_AMPLITUDE 16000
 #define MAX_MID_AMPLITUDE 16000
 #define MAX_HIGH_AMPLITUDE 16000
+
+// Frequency Bin Ranges
+#define LOW_BIN_START 2
+#define LOW_BIN_END   3
+
+#define MID_BIN_START 4
+#define MID_BIN_END   7
+
+#define HIGH_BIN_START 8
+#define HIGH_BIN_END   25
 
 // ====================================================================
 // FFT & FILTER
@@ -52,15 +70,27 @@ cyhal_adc_channel_t native_chan;
 // ====================================================================
 // ISR
 // ====================================================================
+
+// Use a small buffer to store raw samples for the LPF
+static float lpf_accumulator = 0;
+static int lpf_count = 0;
 static void sampleAudioISR(void *callback_arg, cyhal_timer_event_t event) {
   if (bufferReady) return; 
 
-  decimationCounter++;
-  if (decimationCounter >= DECIMATION_FACTOR) {
-    rawBuffer[sampleIndex] = (uint16_t)(SAR->CHAN_RESULT[0]);
-    sampleIndex++;
-    decimationCounter = 0;
+  // Accumulate raw samples to create a Low-Pass Filter.
+  // As with decimation, we need to make sure no aliasing can happen afterwards.
+  lpf_accumulator += (float)(SAR->CHAN_RESULT[0]);
+  lpf_count++;
 
+  // Once we have enough samples, "decimate" by taking the average
+  if (lpf_count >= DECIMATION_FACTOR) {
+    rawBuffer[sampleIndex] = (uint16_t)(lpf_accumulator / DECIMATION_FACTOR);
+    
+    // Reset for next window
+    lpf_accumulator = 0;
+    lpf_count = 0;
+    
+    sampleIndex++;
     if (sampleIndex >= SAMPLES) {
       bufferReady = true;
       sampleIndex = 0;
@@ -75,18 +105,6 @@ void updateVUMeter(Adafruit_NeoPixel &strip, int numLedsLit, uint32_t color) {
   strip.clear();
   for (int i = 0; i < numLedsLit; i++) strip.setPixelColor(i, color);
   strip.show();
-}
-
-void plotSignal(double* data, int const length) 
-{
-  for (int i = 0; i < length; i++) 
-  {
-    Serial.print("Bin:");
-    Serial.print(i);
-    Serial.print(",");
-    Serial.print("Amplitude:");
-    Serial.println(data[i]);
-  }
 }
 
 // ====================================================================
@@ -183,128 +201,13 @@ void setup() {
     Serial.println("System Running.");
 }
 
-void NoteDetectionAlgorithm()
-{
-  // 1. Find the highest amplitude in this FFT frame (excluding DC bin 0)
-  double maxMagnitude = 0;
-  for(int i = 1; i < (SAMPLES/2); i++) {
-      if(vReal[i] > maxMagnitude) {
-          maxMagnitude = vReal[i];
-      }
-  }
-
-  // 2. Amplitude Gate Logic
-  if (maxMagnitude < MIN_AMPLITUDE) {
-      // Note released or gap between picks
-      if (isNoteRinging) {
-          Serial.println("--- Gate Closed (Note Released) ---");
-          // TRIGGER MIDI NOTE OFF HERE
-      }
-      isNoteRinging = false;
-      clearHistory(); 
-      
-  } else if (!isNoteRinging) {
-      // String is loud, algorithm is hunting for a stable frequency
-      double currentFreq = FFT.majorPeak(vReal, SAMPLES, EFFECTIVE_FFT_RATE);
-
-      // Feed the 5-sample watchdog
-      freqHistory[historyIndex] = currentFreq;
-      historyIndex = (historyIndex + 1) % HISTORY_SIZE;
-
-      // Count matches (using absolute difference for floating point math)
-      int matchCount = 0;
-      for (int i = 0; i < HISTORY_SIZE; i++) {
-          if (freqHistory[i] > 0.0) { // Ignore empty slots
-              if (abs(freqHistory[i] - currentFreq) <= FREQ_TOLERANCE) {
-                  matchCount++;
-              }
-          }
-      }
-
-      // Fire if 3 out of 5 frames match
-      if (matchCount >= CONFIDENCE_THRESHOLD) {
-          Serial.print(">>> STABLE FREQUENCY DETECTED: ");
-          Serial.print(currentFreq);
-          Serial.print(" Hz");
-          Serial.print(", Note: ");
-          Serial.println(getClosestNote(currentFreq));
-
-          // *** PASS currentFreq TO YOUR LOOK-UP TABLE HERE ***
-          // *** TRIGGER MIDI NOTE ON HERE ***
-          
-          // Lock the algorithm until volume drops
-          isNoteRinging = true; 
-          clearHistory();
-      }
-  }
-}
-
-void PeakDetectionLED()
-{
-  // 1. Peak Detection (Find Linear Max)
-  double maxLow = 0, maxMid = 0, maxHigh = 0;
-  for (int i = 2; i <= 4; i++) if (vReal[i] > maxLow) maxLow = vReal[i];
-  for (int i = 5; i <= 10; i++) if (vReal[i] > maxMid) maxMid = vReal[i];
-  for (int i = 11; i <= 25; i++) if (vReal[i] > maxHigh) maxHigh = vReal[i];
-
-  // 2. Convert to Decibels (dB)
-  double dbLow  = (maxLow > 1.0)  ? 20.0 * log10(maxLow)  : 0.0;
-  double dbMid  = (maxMid > 1.0)  ? 20.0 * log10(maxMid)  : 0.0;
-  double dbHigh = (maxHigh > 1.0) ? 20.0 * log10(maxHigh) : 0.0;
-
-  // --- NEW: Fundamental Bias / Harmonic Crushing ---
-  
-  // Find the absolute loudest band in this frame
-  double globalPeakDB = dbLow;
-  if (dbMid > globalPeakDB) globalPeakDB = dbMid;
-  if (dbHigh > globalPeakDB) globalPeakDB = dbHigh;
-
-  // CASCADING GATE: 
-  // If the Low band is within 6dB of the absolute loudest peak, 
-  // we declare it the fundamental note and crush everything above it.
-  if (dbLow >= (globalPeakDB - 6.0)) {
-      dbMid -= 30.0;
-      dbHigh -= 30.0;
-  } 
-  // If Low wasn't the fundamental, check if Mid is driving the signal
-  else if (dbMid >= (globalPeakDB - 6.0)) {
-      dbHigh -= 25.0; // Crush the high harmonics
-  }
-
-  // 3. Clean up the floor (Force negative/crushed values up to MIN_DB)
-  if (dbLow < MIN_DB) dbLow = MIN_DB;
-  if (dbMid < MIN_DB) dbMid = MIN_DB;
-  if (dbHigh < MIN_DB) dbHigh = MIN_DB;
-
-  // 4. Update LEDs 
-  // Note: I reverted the mapping back to a static MIN_DB -> MAX_DB scale. 
-  // Dynamic scaling combined with aggressive dampening causes visual flickering.
-  int ledsLow  = map(constrain((int)dbLow, MIN_DB, MAX_DB), MIN_DB, MAX_DB, 0, NUM_LEDS);
-  int ledsMid  = map(constrain((int)dbMid, MIN_DB, MAX_DB), MIN_DB, MAX_DB, 0, NUM_LEDS);
-  int ledsHigh = map(constrain((int)dbHigh, MIN_DB, MAX_DB), MIN_DB, MAX_DB, 0, NUM_LEDS);
-
-  updateVUMeter(stripLow, ledsLow, stripLow.Color(255, 0, 0));
-  updateVUMeter(stripMid, ledsMid, stripMid.Color(0, 255, 0));
-  updateVUMeter(stripHigh, ledsHigh, stripHigh.Color(0, 0, 255));
-}
-
 // ====================================================================
 // LOOP
 // ====================================================================
 void loop() {
     if (bufferReady) {
-        // 1. Filtering
-        for (int i = 0; i < SAMPLES; i++) {
-            double rawData = rawBuffer[i];
-            mAvgSum -= mAvgBuffer[mAvgIndex];
-            mAvgBuffer[mAvgIndex] = rawData;
-            mAvgSum += rawData;
-            mAvgIndex = (mAvgIndex + 1) % MAVG_WINDOW;
-            vReal[i] = rawData - (mAvgSum / MAVG_WINDOW);
-            vImag[i] = 0.0;
-        }
+        MovingAvgFilter();
 
-        // 2. FFT
         FFT.windowing(vReal, SAMPLES, FFT_WIN_TYP_HANN, FFT_FORWARD);
         FFT.compute(vReal, vImag, SAMPLES, FFT_FORWARD);
         FFT.complexToMagnitude(vReal, vImag, SAMPLES);
@@ -315,4 +218,115 @@ void loop() {
 
         bufferReady = false;
     }
+}
+
+// Normally, peaks at lower frequencies get
+// detected easier as the default level is already
+// higher. Using a moving average we can measure that
+// default level and remove it. Thus the detection later
+// works over all frequencies using the same threshold.
+void MovingAvgFilter()
+{
+  for (int i = 0; i < SAMPLES; i++) {
+    double rawData = rawBuffer[i];
+    mAvgSum -= mAvgBuffer[mAvgIndex];
+    mAvgBuffer[mAvgIndex] = rawData;
+    mAvgSum += rawData;
+    mAvgIndex = (mAvgIndex + 1) % MAVG_WINDOW;
+    vReal[i] = rawData - (mAvgSum / MAVG_WINDOW);
+    vImag[i] = 0.0;
+  }
+}
+
+void NoteDetectionAlgorithm()
+{
+  // Find the highest amplitude in this FFT frame (excluding DC bin 0)
+  double maxMagnitude = 0;
+  for(int i = 1; i < (SAMPLES/2); i++) {
+      if(vReal[i] > maxMagnitude) {
+          maxMagnitude = vReal[i];
+      }
+  }
+
+  if (maxMagnitude < MIN_AMPLITUDE) {
+      if (isNoteRinging) {
+          Serial.println("--- Gate Closed (Note Released) ---");
+          // TRIGGER MIDI NOTE OFF HERE
+      }
+      isNoteRinging = false;
+      clearHistory(); 
+      
+  } else if (!isNoteRinging) {
+      double currentFreq = FFT.majorPeak(vReal, SAMPLES, EFFECTIVE_FFT_RATE);
+
+      freqHistory[historyIndex] = currentFreq;
+      historyIndex = (historyIndex + 1) % HISTORY_SIZE;
+
+      // Count matches
+      int matchCount = 0;
+      for (int i = 0; i < HISTORY_SIZE; i++) {
+          if (freqHistory[i] > 0.0) {
+              if (abs(freqHistory[i] - currentFreq) <= FREQ_TOLERANCE) {
+                  matchCount++;
+              }
+          }
+      }
+
+      if (matchCount >= CONFIDENCE_THRESHOLD) {
+          Serial.print(">>> STABLE FREQUENCY DETECTED: ");
+          Serial.print(currentFreq);
+          Serial.print(" Hz");
+          Serial.print(", Note: ");
+          Serial.println(getClosestNote(currentFreq));
+
+          // TRIGGER MIDI NOTE ON HERE
+          
+          // Lock the algorithm until volume drops
+          isNoteRinging = true; 
+          clearHistory();
+      }
+  }
+}
+
+void PeakDetectionLED()
+{
+  // Peak Detection (Find Linear Max)
+  double maxLow = 0, maxMid = 0, maxHigh = 0;
+  for (int i = LOW_BIN_START; i <= LOW_BIN_END; i++)   if (vReal[i] > maxLow)  maxLow = vReal[i];
+  for (int i = MID_BIN_START; i <= MID_BIN_END; i++)   if (vReal[i] > maxMid)  maxMid = vReal[i];
+  for (int i = HIGH_BIN_START; i <= HIGH_BIN_END; i++) if (vReal[i] > maxHigh) maxHigh = vReal[i];
+
+  // Convert to Decibels (dB)
+  double dbLow  = (maxLow > 1.0)  ? 20.0 * log10(maxLow)  : 0.0;
+  double dbMid  = (maxMid > 1.0)  ? 20.0 * log10(maxMid)  : 0.0;
+  double dbHigh = (maxHigh > 1.0) ? 20.0 * log10(maxHigh) : 0.0;
+
+  // Find the absolute loudest band in this frame
+  double globalPeakDB = dbLow;
+  if (dbMid > globalPeakDB) globalPeakDB = dbMid;
+  if (dbHigh > globalPeakDB) globalPeakDB = dbHigh;
+
+  // CASCADING GATE: 
+  // If the Low band is within 6dB of the absolute loudest peak, 
+  // we declare it the fundamental note and decrease everything above it.
+  if (dbLow >= (globalPeakDB - 6.0)) {
+      dbMid -= 30.0;
+      dbHigh -= 30.0;
+  } 
+  // If Low wasn't the fundamental, check if Mid is driving the signal
+  else if (dbMid >= (globalPeakDB - 6.0)) {
+      dbHigh -= 25.0; // remove the decrease harmonics
+  }
+
+  if (dbLow < MIN_DB) dbLow = MIN_DB;
+  if (dbMid < MIN_DB) dbMid = MIN_DB;
+  if (dbHigh < MIN_DB) dbHigh = MIN_DB;
+
+  int ledsLow  = map(constrain((int)dbLow, MIN_DB, MAX_DB), MIN_DB, MAX_DB, 0, NUM_LEDS);
+  int ledsMid  = map(constrain((int)dbMid, MIN_DB, MAX_DB), MIN_DB, MAX_DB, 0, NUM_LEDS);
+  int ledsHigh = map(constrain((int)dbHigh, MIN_DB, MAX_DB), MIN_DB, MAX_DB, 0, NUM_LEDS);
+
+  updateVUMeter(stripLow, ledsLow, stripLow.Color(255, 0, 0));
+  updateVUMeter(stripMid, ledsMid, stripMid.Color(0, 255, 0));
+  updateVUMeter(stripHigh, ledsHigh, stripHigh.Color(0, 0, 255));
 }
