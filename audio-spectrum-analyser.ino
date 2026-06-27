@@ -243,9 +243,9 @@ void PeakDetectionLED()
 {
   // 1. Peak Detection (Find Linear Max)
   double maxLow = 0, maxMid = 0, maxHigh = 0;
-  for (int i = 2; i <= 6; i++) if (vReal[i] > maxLow) maxLow = vReal[i];
-  for (int i = 7; i <= 14; i++) if (vReal[i] > maxMid) maxMid = vReal[i];
-  for (int i = 15; i <= 25; i++) if (vReal[i] > maxHigh) maxHigh = vReal[i];
+  for (int i = 2; i <= 4; i++) if (vReal[i] > maxLow) maxLow = vReal[i];
+  for (int i = 5; i <= 10; i++) if (vReal[i] > maxMid) maxMid = vReal[i];
+  for (int i = 11; i <= 25; i++) if (vReal[i] > maxHigh) maxHigh = vReal[i];
 
   // 2. Convert to Decibels (dB)
   double dbLow  = (maxLow > 1.0)  ? 20.0 * log10(maxLow)  : 0.0;
